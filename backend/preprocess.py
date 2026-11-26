@@ -62,9 +62,19 @@ def _thumbnail(rgb: np.ndarray, size: int = 96) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buffer).decode() if ok else ""
 
 
+TRAIN_IMAGE_SIZE = 32  # CIFAKE images are 32x32; match that before upscaling (see training/train_image.py)
+
+
 def preprocess_image(file_path: str):
     image = Image.open(file_path).convert("RGB")
     details = {"width": image.width, "height": image.height}
+    # Centre-crop to a square and downscale to the training resolution so a sharp
+    # high-resolution photo looks like the data the model learned from.
+    side = min(image.size)
+    left, top = (image.width - side) // 2, (image.height - side) // 2
+    image = image.crop((left, top, left + side, top + side))
+    if side > TRAIN_IMAGE_SIZE:
+        image = image.resize((TRAIN_IMAGE_SIZE, TRAIN_IMAGE_SIZE), Image.BICUBIC)
     return image_transform(image).unsqueeze(0), details
 
 
