@@ -42,7 +42,7 @@ function ResultCard({
     }
 
     if (fileType === "video") {
-      return "CNN + LSTM";
+      return "EfficientNet-B0 + BiLSTM (face crops)";
     }
 
     if (fileType === "audio") {

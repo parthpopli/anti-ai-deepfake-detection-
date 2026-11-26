@@ -1,21 +1,27 @@
-﻿@"
+# Python
 venv/
 .venv/
 __pycache__/
 *.pyc
 
+# Secrets
 .env
 .env.local
+kaggle.json
 
+# Data, caches, uploads
 dataset/
 backend/uploads/
 backend/cache/
 training/cache/
 
+# Model weights (download from Drive / train on Colab)
+*.pth
+*.pt
+*.onnx
+*.metrics.json
+
+# Frontend
 node_modules/
 dist/
 build/
-
-*.pth
-*.pt
-"@ | Out-File -Encoding utf8 .gitignore

@@ -3,16 +3,15 @@ uvicorn
 python-multipart
 
 numpy
-opencv-python
+opencv-python>=4.8   # 4.8+ needed for the YuNet face detector
 pillow
+imageio-ffmpeg
 
 torch
 torchvision
-torchaudio
 
 librosa
 soundfile
 
 scikit-learn
-matplotlib
-pandas
+tqdm

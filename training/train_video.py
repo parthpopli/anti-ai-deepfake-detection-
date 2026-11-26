@@ -1,442 +1,206 @@
-from pathlib import Path
-import re
-import sys
+"""Step 2 of video training: fine-tune VideoDeepfakeModel on cached face crops.
 
+    python training/train_video.py --faces /content/faces --out backend/weights/video_model.pth
+
+Needs a GPU for reasonable speed (Colab T4: ~5-10 min/epoch for ~6k videos).
+Best checkpoint is chosen by validation ROC-AUC; final metrics on the held-out
+test split are printed and saved next to the weights as JSON.
+"""
+
+import argparse
+import csv
+import json
+import math
+from pathlib import Path
+import random
+import sys
+import time
+
+import numpy as np
 import torch
 from PIL import Image
+from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
 from torch import nn
-from torch.optim import Adam
 from torch.utils.data import DataLoader, Dataset
-from torchvision import transforms
-from tqdm import tqdm
+from torchvision.transforms import v2 as T
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.append(str(PROJECT_ROOT))
+sys.path.append(str(PROJECT_ROOT / "backend"))
 
-from backend.models.video_cnn_lstm import VideoCNNLSTM
+from models.video_model import VideoDeepfakeModel  # noqa: E402
 
-DATASET_FOLDER = PROJECT_ROOT / "dataset" / "video" / "1000_videos"
-TRAIN_FOLDER = DATASET_FOLDER / "train"
-VALIDATION_FOLDER = DATASET_FOLDER / "validation"
-
-CACHE_FOLDER = PROJECT_ROOT / "dataset" / "video" / "frame_feature_cache"
-WEIGHTS_FOLDER = PROJECT_ROOT / "backend" / "weights"
-WEIGHTS_PATH = WEIGHTS_FOLDER / "video_model.pth"
-
-IMAGE_SIZE = 112
-SEQUENCE_LENGTH = 20
-BATCH_SIZE = 8
-EPOCHS = 15
-LEARNING_RATE = 0.0003
-NUM_WORKERS = 0
-FEATURE_BATCH_SIZE = 32
-
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-CLASS_MAPPING = {"fake": 0, "real": 1}
-
-frame_transform = transforms.Compose(
-    [
-        transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
-        transforms.ToTensor(),
-        transforms.Normalize(
-            mean=[0.485, 0.456, 0.406],
-            std=[0.229, 0.224, 0.225],
-        ),
-    ]
-)
+MEAN = [0.485, 0.456, 0.406]
+STD = [0.229, 0.224, 0.225]
 
 
-def get_video_id(file_path: Path) -> str:
-    stem = file_path.stem
-
-    if "_" not in stem:
-        raise ValueError(f"Invalid frame filename: {file_path.name}")
-
-    return stem.rsplit("_", 1)[0]
-
-
-def get_frame_number(file_path: Path) -> int:
-    match = re.search(r"_(\d+)$", file_path.stem)
-
-    if match is None:
-        raise ValueError(f"Could not read frame number: {file_path.name}")
-
-    return int(match.group(1))
-
-
-def collect_video_groups(split_folder: Path):
-    groups = []
-
-    for class_name, label in CLASS_MAPPING.items():
-        class_folder = split_folder / class_name
-
-        if not class_folder.exists():
-            raise FileNotFoundError(f"Missing folder: {class_folder}")
-
-        grouped_frames = {}
-
-        for file_path in class_folder.glob("*.png"):
-            video_id = get_video_id(file_path)
-            grouped_frames.setdefault(video_id, []).append(file_path)
-
-        for video_id, frame_paths in grouped_frames.items():
-            frame_paths.sort(key=get_frame_number)
-
-            groups.append(
-                {
-                    "video_id": video_id,
-                    "frames": frame_paths,
-                    "label": label,
-                    "class_name": class_name,
-                }
-            )
-
-    return groups
-
-
-def sample_frame_paths(frame_paths, sequence_length):
-    if len(frame_paths) == 0:
-        raise ValueError("Video group contains no frames")
-
-    if len(frame_paths) >= sequence_length:
-        indexes = torch.linspace(
-            0,
-            len(frame_paths) - 1,
-            steps=sequence_length,
-        ).long()
-
-        return [frame_paths[index.item()] for index in indexes]
-
-    selected_paths = list(frame_paths)
-
-    while len(selected_paths) < sequence_length:
-        selected_paths.append(selected_paths[-1])
-
-    return selected_paths
-
-
-def load_frame_tensor(frame_path: Path) -> torch.Tensor:
-    image = Image.open(frame_path).convert("RGB")
-    return frame_transform(image)
-
-
-def create_feature_cache(model, split_folder, split_name):
-    video_groups = collect_video_groups(split_folder)
-
-    split_cache_folder = CACHE_FOLDER / split_name
-    split_cache_folder.mkdir(parents=True, exist_ok=True)
-
-    cache_files = []
-    failed_groups = []
-
-    model.eval()
-
-    progress_bar = tqdm(
-        video_groups,
-        desc=f"Caching {split_name} sequences",
-        unit="video",
-    )
-
-    for group in progress_bar:
-        video_id = group["video_id"]
-        class_name = group["class_name"]
-        label = group["label"]
-
-        class_cache_folder = split_cache_folder / class_name
-        class_cache_folder.mkdir(parents=True, exist_ok=True)
-
-        cache_path = class_cache_folder / f"{video_id}.pt"
-
-        progress_bar.set_postfix(current=f"{class_name}/{video_id}")
-
-        if cache_path.exists():
-            cache_files.append(cache_path)
-            continue
-
-        try:
-            selected_paths = sample_frame_paths(
-                group["frames"],
-                SEQUENCE_LENGTH,
-            )
-
-            frames = torch.stack(
-                [load_frame_tensor(path) for path in selected_paths]
-            )
-
-            feature_chunks = []
-
-            with torch.no_grad():
-                for start in range(0, len(frames), FEATURE_BATCH_SIZE):
-                    batch = frames[start : start + FEATURE_BATCH_SIZE].to(DEVICE)
-
-                    features = model.cnn(batch)
-                    features = features.reshape(features.size(0), 512)
-
-                    feature_chunks.append(features.cpu())
-
-            sequence_features = torch.cat(feature_chunks, dim=0)
-
-            torch.save(
-                {
-                    "features": sequence_features,
-                    "label": label,
-                    "video_id": video_id,
-                    "class_name": class_name,
-                },
-                cache_path,
-            )
-
-            cache_files.append(cache_path)
-
-        except Exception as error:
-            failed_groups.append(video_id)
-            tqdm.write(f"Skipped {class_name}/{video_id}: {error}")
-
-    print(
-        f"\n{split_name.capitalize()} sequences cached: "
-        f"{len(cache_files)}"
-    )
-
-    if failed_groups:
-        print(f"Failed sequences: {len(failed_groups)}")
-
-    return cache_files
-
-
-class CachedVideoDataset(Dataset):
-    def __init__(self, cache_files):
-        self.cache_files = cache_files
+class FaceClipDataset(Dataset):
+    def __init__(self, rows, faces_root: Path, num_frames: int, train: bool):
+        self.rows = rows
+        self.faces_root = faces_root
+        self.num_frames = num_frames
+        self.train = train
+        # v2 transforms on a (T, C, H, W) tensor apply the SAME random params to every frame
+        augment = [
+            T.RandomHorizontalFlip(),
+            T.RandomResizedCrop(224, scale=(0.8, 1.0), ratio=(0.9, 1.1), antialias=True),
+            T.ColorJitter(0.2, 0.2, 0.2, 0.02),
+            T.RandomApply([T.GaussianBlur(5, sigma=(0.1, 1.5))], p=0.2),
+        ] if train else [T.Resize((224, 224), antialias=True)]
+        self.transform = T.Compose([*augment, T.ToDtype(torch.float32, scale=True), T.Normalize(MEAN, STD)])
 
     def __len__(self):
-        return len(self.cache_files)
+        return len(self.rows)
+
+    def _pick(self, paths):
+        n = len(paths)
+        if self.train and n > self.num_frames:
+            # random temporal subset (sorted) = temporal augmentation
+            idx = sorted(random.sample(range(n), self.num_frames))
+        else:
+            idx = np.linspace(0, n - 1, self.num_frames).round().astype(int).tolist()
+        return [paths[i] for i in idx]
 
     def __getitem__(self, index):
-        data = torch.load(
-            self.cache_files[index],
-            map_location="cpu",
-            weights_only=False,
-        )
-
-        return data["features"], data["label"]
-
-
-def forward_from_features(model, features):
-    lstm_output, _ = model.lstm(features)
-    last_output = lstm_output[:, -1, :]
-    return model.classifier(last_output)
+        row = self.rows[index]
+        paths = sorted((self.faces_root / row["video_id"]).glob("*.jpg"))
+        frames = [torch.from_numpy(np.array(Image.open(p).convert("RGB"))).permute(2, 0, 1)
+                  for p in self._pick(paths)]
+        clip = self.transform(torch.stack(frames))
+        return clip, int(row["label"])
 
 
-def train_one_epoch(model, data_loader, loss_function, optimizer, epoch):
-    model.train()
-
-    total_loss = 0.0
-    correct_predictions = 0
-    total_videos = 0
-
-    progress_bar = tqdm(
-        data_loader,
-        desc=f"Epoch {epoch} - Training",
-        unit="batch",
-    )
-
-    for features, labels in progress_bar:
-        features = features.to(DEVICE)
-        labels = labels.to(DEVICE)
-
-        optimizer.zero_grad()
-
-        outputs = forward_from_features(model, features)
-        loss = loss_function(outputs, labels)
-
-        loss.backward()
-        optimizer.step()
-
-        predictions = outputs.argmax(dim=1)
-        current_batch_size = labels.size(0)
-
-        total_loss += loss.item() * current_batch_size
-        correct_predictions += (predictions == labels).sum().item()
-        total_videos += current_batch_size
-
-        progress_bar.set_postfix(
-            loss=f"{total_loss / total_videos:.4f}",
-            accuracy=f"{correct_predictions / total_videos * 100:.2f}%",
-        )
-
-    return (
-        total_loss / total_videos,
-        correct_predictions / total_videos,
-    )
-
-
-def validate(model, data_loader, loss_function, epoch):
+def evaluate(model, loader, device):
     model.eval()
-
-    total_loss = 0.0
-    correct_predictions = 0
-    total_videos = 0
-
-    progress_bar = tqdm(
-        data_loader,
-        desc=f"Epoch {epoch} - Validation",
-        unit="batch",
-    )
-
-    with torch.no_grad():
-        for features, labels in progress_bar:
-            features = features.to(DEVICE)
-            labels = labels.to(DEVICE)
-
-            outputs = forward_from_features(model, features)
-            loss = loss_function(outputs, labels)
-
-            predictions = outputs.argmax(dim=1)
-            current_batch_size = labels.size(0)
-
-            total_loss += loss.item() * current_batch_size
-            correct_predictions += (predictions == labels).sum().item()
-            total_videos += current_batch_size
-
-            progress_bar.set_postfix(
-                loss=f"{total_loss / total_videos:.4f}",
-                accuracy=f"{correct_predictions / total_videos * 100:.2f}%",
-            )
-
-    return (
-        total_loss / total_videos,
-        correct_predictions / total_videos,
-    )
+    probs, labels = [], []
+    with torch.no_grad(), torch.autocast(device.type, enabled=device.type == "cuda"):
+        for clips, y in loader:
+            out = model(clips.to(device, non_blocking=True)).float()
+            probs.append(torch.softmax(out, 1)[:, 0].cpu())  # P(fake)
+            labels.append(y)
+    p_fake = torch.cat(probs).numpy()
+    is_fake = (torch.cat(labels).numpy() == 0).astype(int)
+    pred_fake = (p_fake >= 0.5).astype(int)
+    auc = roc_auc_score(is_fake, p_fake) if len(set(is_fake)) > 1 else float("nan")
+    return {
+        "accuracy": float(accuracy_score(is_fake, pred_fake)),
+        "auc": float(auc),
+        "f1_fake": float(f1_score(is_fake, pred_fake, zero_division=0)),
+        "n": int(len(is_fake)),
+    }
 
 
 def main():
-    print("Using device:", DEVICE)
-    print("Dataset:", DATASET_FOLDER)
-    print("Sequence length:", SEQUENCE_LENGTH)
-    print("Image size:", IMAGE_SIZE)
-    print("Batch size:", BATCH_SIZE)
-    print("Epochs:", EPOCHS)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--faces", required=True, type=Path, help="output folder of extract_faces.py")
+    parser.add_argument("--out", type=Path, default=PROJECT_ROOT / "backend" / "weights" / "video_model.pth")
+    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--num-frames", type=int, default=8, help="frames per clip during training")
+    parser.add_argument("--eval-frames", type=int, default=16)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--backbone-lr", type=float, default=5e-5)
+    parser.add_argument("--patience", type=int, default=4)
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--resume", action="store_true", help="continue from --out checkpoint")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
 
-    model = VideoCNNLSTM(
-        hidden_size=256,
-        num_layers=1,
-        num_classes=2,
-    ).to(DEVICE)
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print("Device:", device)
 
-    for parameter in model.cnn.parameters():
-        parameter.requires_grad = False
+    with (args.faces / "manifest.csv").open() as file:
+        rows = list(csv.DictReader(file))
+    splits = {s: [r for r in rows if r["split"] == s] for s in ("train", "val", "test")}
+    for s, r in splits.items():
+        n_fake = sum(x["label"] == "0" for x in r)
+        print(f"{s:5s}: {len(r)} videos ({len(r) - n_fake} real, {n_fake} fake)")
 
-    train_groups = collect_video_groups(TRAIN_FOLDER)
-    validation_groups = collect_video_groups(VALIDATION_FOLDER)
+    def loader(split, train):
+        ds = FaceClipDataset(splits[split], args.faces, args.num_frames if train else args.eval_frames, train)
+        return DataLoader(ds, batch_size=args.batch_size if train else max(1, args.batch_size // 2),
+                          shuffle=train, num_workers=args.workers, pin_memory=device.type == "cuda",
+                          drop_last=train, persistent_workers=args.workers > 0)
 
-    print("\nDetected training video groups:", len(train_groups))
-    print("Detected validation video groups:", len(validation_groups))
+    train_loader, val_loader = loader("train", True), loader("val", False)
 
-    print("\nPreparing CNN feature cache...")
+    model = VideoDeepfakeModel().to(device)
+    if args.resume and args.out.exists():
+        model.load_state_dict(torch.load(args.out, map_location=device)["model_state_dict"])
+        print("Resumed from", args.out)
 
-    train_cache_files = create_feature_cache(
-        model,
-        TRAIN_FOLDER,
-        "train_1000_videos",
-    )
+    # Class-balanced loss: FF++ has ~5x more fake than real videos
+    n_fake = sum(r["label"] == "0" for r in splits["train"])
+    n_real = len(splits["train"]) - n_fake
+    class_weights = torch.tensor([len(splits["train"]) / (2 * max(n_fake, 1)),
+                                  len(splits["train"]) / (2 * max(n_real, 1))], device=device)
+    loss_fn = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=0.05)
 
-    validation_cache_files = create_feature_cache(
-        model,
-        VALIDATION_FOLDER,
-        "validation_1000_videos",
-    )
+    head_params = [p for n, p in model.named_parameters() if not n.startswith("cnn.")]
+    optimizer = torch.optim.AdamW([
+        {"params": model.cnn.parameters(), "lr": args.backbone_lr},
+        {"params": head_params, "lr": args.lr},
+    ], weight_decay=1e-2)
+    total_steps = args.epochs * len(train_loader)
+    warmup = max(1, len(train_loader) // 2)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lambda s: min(1.0, (s + 1) / warmup) * 0.5 * (1 + math.cos(math.pi * min(s, total_steps) / total_steps)))
+    scaler = torch.amp.GradScaler(enabled=device.type == "cuda")
 
-    if len(train_cache_files) == 0:
-        raise ValueError("No valid training sequences found")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    best_auc, bad_epochs, history = -1.0, 0, []
 
-    if len(validation_cache_files) == 0:
-        raise ValueError("No valid validation sequences found")
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        start, running, seen = time.time(), 0.0, 0
+        for step, (clips, labels) in enumerate(train_loader, 1):
+            clips, labels = clips.to(device, non_blocking=True), labels.to(device)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device.type, enabled=device.type == "cuda"):
+                loss = loss_fn(model(clips), labels)
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+            scheduler.step()
+            running += loss.item() * labels.size(0)
+            seen += labels.size(0)
+            if step % 50 == 0:
+                print(f"  epoch {epoch} step {step}/{len(train_loader)} loss {running / seen:.4f}", flush=True)
 
-    train_dataset = CachedVideoDataset(train_cache_files)
-    validation_dataset = CachedVideoDataset(validation_cache_files)
+        val = evaluate(model, val_loader, device)
+        history.append({"epoch": epoch, "train_loss": running / max(seen, 1), **{f"val_{k}": v for k, v in val.items()}})
+        print(f"Epoch {epoch}/{args.epochs}  loss {running / max(seen, 1):.4f}  "
+              f"val acc {val['accuracy']:.4f}  val AUC {val['auc']:.4f}  ({time.time() - start:.0f}s)", flush=True)
 
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=BATCH_SIZE,
-        shuffle=True,
-        num_workers=NUM_WORKERS,
-    )
+        # AUC is the selection metric; fall back to accuracy if val has a single class
+        score = val["auc"] if not math.isnan(val["auc"]) else val["accuracy"]
+        if score > best_auc:
+            best_auc, bad_epochs = score, 0
+            torch.save({
+                "model_state_dict": model.state_dict(),
+                "class_mapping": {"fake": 0, "real": 1},
+                "architecture": "efficientnet_b0+bilstm+attention",
+                "num_frames": args.eval_frames,
+                "image_size": 224,
+                "epoch": epoch,
+                "val_metrics": val,
+            }, args.out)
+            print("  saved best ->", args.out)
+        else:
+            bad_epochs += 1
+            if bad_epochs >= args.patience:
+                print("Early stopping.")
+                break
 
-    validation_loader = DataLoader(
-        validation_dataset,
-        batch_size=BATCH_SIZE,
-        shuffle=False,
-        num_workers=NUM_WORKERS,
-    )
-
-    print("\nTraining sequences:", len(train_dataset))
-    print("Validation sequences:", len(validation_dataset))
-    print("Training batches:", len(train_loader))
-    print("Validation batches:", len(validation_loader))
-
-    loss_function = nn.CrossEntropyLoss()
-
-    optimizer = Adam(
-        list(model.lstm.parameters())
-        + list(model.classifier.parameters()),
-        lr=LEARNING_RATE,
-        weight_decay=1e-5,
-    )
-
-    best_validation_accuracy = 0.0
-
-    WEIGHTS_FOLDER.mkdir(parents=True, exist_ok=True)
-
-    print("\nStarting CNN + LSTM training...\n")
-
-    for epoch in range(1, EPOCHS + 1):
-        train_loss, train_accuracy = train_one_epoch(
-            model,
-            train_loader,
-            loss_function,
-            optimizer,
-            epoch,
-        )
-
-        validation_loss, validation_accuracy = validate(
-            model,
-            validation_loader,
-            loss_function,
-            epoch,
-        )
-
-        print(
-            f"\nEpoch [{epoch}/{EPOCHS}]\n"
-            f"Train Loss: {train_loss:.4f}\n"
-            f"Train Accuracy: {train_accuracy * 100:.2f}%\n"
-            f"Validation Loss: {validation_loss:.4f}\n"
-            f"Validation Accuracy: "
-            f"{validation_accuracy * 100:.2f}%\n"
-        )
-
-        if validation_accuracy > best_validation_accuracy:
-            best_validation_accuracy = validation_accuracy
-
-            torch.save(
-                {
-                    "model_state_dict": model.state_dict(),
-                    "class_mapping": CLASS_MAPPING,
-                    "validation_accuracy": validation_accuracy,
-                    "epoch": epoch,
-                    "sequence_length": SEQUENCE_LENGTH,
-                    "image_size": IMAGE_SIZE,
-                    "dataset": "1000_videos_frame_sequences",
-                },
-                WEIGHTS_PATH,
-            )
-
-            print("Best video model saved:", WEIGHTS_PATH)
-
-    print(
-        "\nVideo training completed."
-        f"\nBest validation accuracy: "
-        f"{best_validation_accuracy * 100:.2f}%"
-    )
+    model.load_state_dict(torch.load(args.out, map_location=device)["model_state_dict"])
+    report = {"best_val_score": best_auc, "history": history}
+    if splits["test"]:
+        report["test"] = evaluate(model, loader("test", False), device)
+        print("TEST:", json.dumps(report["test"], indent=2))
+    args.out.with_suffix(".metrics.json").write_text(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
