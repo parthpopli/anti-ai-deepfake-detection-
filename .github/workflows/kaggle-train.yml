@@ -1,0 +1,29 @@
+name: Launch Kaggle training
+
+# Runs on GitHub's servers, so training keeps progressing when the laptop is closed.
+# Needs a repository secret KAGGLE_API_TOKEN (Settings > Secrets and variables > Actions).
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skip if secret is missing
+        id: check
+        run: |
+          if [ -z "$KAGGLE_API_TOKEN" ]; then echo "KAGGLE_API_TOKEN secret not set; skipping."; echo "skip=1" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.check.outputs.skip != '1'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - if: steps.check.outputs.skip != '1'
+        run: pip install -q kaggle six
+      - if: steps.check.outputs.skip != '1'
+        run: python deploy/kaggle/launch_once.py deploy/kaggle/video-large

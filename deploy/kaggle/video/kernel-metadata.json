@@ -1,0 +1,13 @@
+{
+  "id": "parthpopli0000/deepfake-video-training",
+  "title": "deepfake-video-training",
+  "code_file": "train_kernel.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": ["xdxd003/ff-c23"],
+  "competition_sources": [],
+  "kernel_sources": []
+}
