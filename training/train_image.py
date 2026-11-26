@@ -1,394 +1,134 @@
+"""Fine-tune the image model (ResNet18, all layers) on a real/fake image folder dataset.
+
+    python training/train_image.py --train /data/train --test /data/test --out backend/weights/image_model.pth
+
+Folders must contain class sub-folders whose names sort as fake < real
+(e.g. fake/real or FAKE/REAL), giving fake = 0, real = 1 like the other models.
+If --val is not given, 10% of --train is held out for validation.
+Built for CIFAKE (32x32 images, upscaled to 224 to match backend/preprocess.py).
+"""
+
+import argparse
+import json
+import math
 from pathlib import Path
-import random
 import sys
+import time
 
 import torch
+from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
 from torch import nn
-from torch.optim import Adam
 from torch.utils.data import DataLoader, Subset
 from torchvision import datasets, transforms
-from tqdm import tqdm
 
-
-# Allow imports from the project root
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.append(str(PROJECT_ROOT))
+sys.path.append(str(PROJECT_ROOT / "backend"))
 
-from backend.models.image_cnn import ImageCNN
+from models.image_cnn import ImageCNN  # noqa: E402
 
-
-# -------------------- SETTINGS --------------------
-
-IMAGE_SIZE = 224
-BATCH_SIZE = 64
-EPOCHS = 2
-LEARNING_RATE = 0.001
-
-# Smaller balanced subsets for faster CPU training
-MAX_TRAIN_IMAGES_PER_CLASS = 2000
-MAX_VALIDATION_IMAGES_PER_CLASS = 500
-
-TRAIN_FOLDER = PROJECT_ROOT / "dataset" / "image" / "train"
-VALIDATION_FOLDER = PROJECT_ROOT / "dataset" / "image" / "validation"
-
-WEIGHTS_FOLDER = PROJECT_ROOT / "backend" / "weights"
-WEIGHTS_PATH = WEIGHTS_FOLDER / "image_model.pth"
-
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-# Keep this at 0 on Windows for stable multiprocessing
-NUM_WORKERS = 0
-RANDOM_SEED = 42
+MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
+train_tf = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.RandomHorizontalFlip(),
+    transforms.RandomResizedCrop(224, scale=(0.85, 1.0), ratio=(0.95, 1.05)),
+    transforms.ToTensor(),
+    transforms.Normalize(MEAN, STD),
+])
+eval_tf = transforms.Compose([transforms.Resize((224, 224)), transforms.ToTensor(), transforms.Normalize(MEAN, STD)])
 
 
-# -------------------- TRANSFORMS --------------------
-
-train_transform = transforms.Compose(
-    [
-        transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
-        transforms.RandomHorizontalFlip(),
-        transforms.RandomRotation(10),
-        transforms.ColorJitter(
-            brightness=0.2,
-            contrast=0.2,
-        ),
-        transforms.ToTensor(),
-        transforms.Normalize(
-            mean=[0.485, 0.456, 0.406],
-            std=[0.229, 0.224, 0.225],
-        ),
-    ]
-)
-
-validation_transform = transforms.Compose(
-    [
-        transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
-        transforms.ToTensor(),
-        transforms.Normalize(
-            mean=[0.485, 0.456, 0.406],
-            std=[0.229, 0.224, 0.225],
-        ),
-    ]
-)
-
-
-# -------------------- BALANCED SUBSET --------------------
-
-def create_balanced_subset(
-    dataset: datasets.ImageFolder,
-    images_per_class: int,
-) -> Subset:
-    random.seed(RANDOM_SEED)
-
-    class_indices: dict[int, list[int]] = {}
-
-    for index, label in enumerate(dataset.targets):
-        if label not in class_indices:
-            class_indices[label] = []
-
-        class_indices[label].append(index)
-
-    selected_indices: list[int] = []
-
-    for label, indices in class_indices.items():
-        random.shuffle(indices)
-
-        number_to_select = min(
-            images_per_class,
-            len(indices),
-        )
-
-        selected_indices.extend(
-            indices[:number_to_select]
-        )
-
-        print(
-            f"Class {label}: selected "
-            f"{number_to_select}/{len(indices)} images"
-        )
-
-    random.shuffle(selected_indices)
-
-    return Subset(dataset, selected_indices)
-
-
-# -------------------- DATA LOADERS --------------------
-
-def create_data_loaders():
-    if not TRAIN_FOLDER.exists():
-        raise FileNotFoundError(
-            f"Training folder not found: {TRAIN_FOLDER}"
-        )
-
-    if not VALIDATION_FOLDER.exists():
-        raise FileNotFoundError(
-            f"Validation folder not found: {VALIDATION_FOLDER}"
-        )
-
-    full_train_dataset = datasets.ImageFolder(
-        root=TRAIN_FOLDER,
-        transform=train_transform,
-    )
-
-    full_validation_dataset = datasets.ImageFolder(
-        root=VALIDATION_FOLDER,
-        transform=validation_transform,
-    )
-
-    if full_train_dataset.class_to_idx != full_validation_dataset.class_to_idx:
-        raise ValueError(
-            "Train and validation class folders do not match.\n"
-            f"Train classes: {full_train_dataset.class_to_idx}\n"
-            f"Validation classes: {full_validation_dataset.class_to_idx}"
-        )
-
-    train_dataset = create_balanced_subset(
-        full_train_dataset,
-        MAX_TRAIN_IMAGES_PER_CLASS,
-    )
-
-    validation_dataset = create_balanced_subset(
-        full_validation_dataset,
-        MAX_VALIDATION_IMAGES_PER_CLASS,
-    )
-
-    if len(train_dataset) == 0:
-        raise ValueError("Training dataset is empty")
-
-    if len(validation_dataset) == 0:
-        raise ValueError("Validation dataset is empty")
-
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=BATCH_SIZE,
-        shuffle=True,
-        num_workers=NUM_WORKERS,
-        pin_memory=DEVICE.type == "cuda",
-    )
-
-    validation_loader = DataLoader(
-        validation_dataset,
-        batch_size=BATCH_SIZE,
-        shuffle=False,
-        num_workers=NUM_WORKERS,
-        pin_memory=DEVICE.type == "cuda",
-    )
-
-    print("Class mapping:", full_train_dataset.class_to_idx)
-    print("Training images:", len(train_dataset))
-    print("Validation images:", len(validation_dataset))
-    print("Training batches:", len(train_loader))
-    print("Validation batches:", len(validation_loader))
-
-    return (
-        train_loader,
-        validation_loader,
-        full_train_dataset.class_to_idx,
-    )
-
-
-# -------------------- TRAINING --------------------
-
-def train_one_epoch(
-    model: nn.Module,
-    data_loader: DataLoader,
-    loss_function: nn.Module,
-    optimizer: Adam,
-    epoch: int,
-) -> tuple[float, float]:
-    model.train()
-
-    total_loss = 0.0
-    correct_predictions = 0
-    total_images = 0
-
-    progress_bar = tqdm(
-        data_loader,
-        desc=f"Epoch {epoch} - Training",
-        unit="batch",
-    )
-
-    for images, labels in progress_bar:
-        images = images.to(
-            DEVICE,
-            non_blocking=True,
-        )
-
-        labels = labels.to(
-            DEVICE,
-            non_blocking=True,
-        )
-
-        optimizer.zero_grad()
-
-        outputs = model(images)
-        loss = loss_function(outputs, labels)
-
-        loss.backward()
-        optimizer.step()
-
-        predicted_labels = outputs.argmax(dim=1)
-        current_batch_size = labels.size(0)
-
-        total_loss += loss.item() * current_batch_size
-        correct_predictions += (
-            predicted_labels == labels
-        ).sum().item()
-        total_images += current_batch_size
-
-        current_loss = total_loss / total_images
-        current_accuracy = correct_predictions / total_images
-
-        progress_bar.set_postfix(
-            loss=f"{current_loss:.4f}",
-            accuracy=f"{current_accuracy * 100:.2f}%",
-        )
-
-    return (
-        total_loss / total_images,
-        correct_predictions / total_images,
-    )
-
-
-# -------------------- VALIDATION --------------------
-
-def validate(
-    model: nn.Module,
-    data_loader: DataLoader,
-    loss_function: nn.Module,
-    epoch: int,
-) -> tuple[float, float]:
+def evaluate(model, loader, device):
     model.eval()
+    probs, labels = [], []
+    with torch.no_grad(), torch.autocast(device.type, enabled=device.type == "cuda"):
+        for x, y in loader:
+            probs.append(torch.softmax(model(x.to(device, non_blocking=True)).float(), 1)[:, 0].cpu())
+            labels.append(y)
+    p_fake = torch.cat(probs).numpy()
+    is_fake = (torch.cat(labels).numpy() == 0).astype(int)
+    pred = (p_fake >= 0.5).astype(int)
+    return {"accuracy": float(accuracy_score(is_fake, pred)),
+            "auc": float(roc_auc_score(is_fake, p_fake)) if len(set(is_fake)) > 1 else float("nan"),
+            "f1_fake": float(f1_score(is_fake, pred, zero_division=0)), "n": int(len(is_fake))}
 
-    total_loss = 0.0
-    correct_predictions = 0
-    total_images = 0
-
-    progress_bar = tqdm(
-        data_loader,
-        desc=f"Epoch {epoch} - Validation",
-        unit="batch",
-    )
-
-    with torch.no_grad():
-        for images, labels in progress_bar:
-            images = images.to(
-                DEVICE,
-                non_blocking=True,
-            )
-
-            labels = labels.to(
-                DEVICE,
-                non_blocking=True,
-            )
-
-            outputs = model(images)
-            loss = loss_function(outputs, labels)
-
-            predicted_labels = outputs.argmax(dim=1)
-            current_batch_size = labels.size(0)
-
-            total_loss += loss.item() * current_batch_size
-            correct_predictions += (
-                predicted_labels == labels
-            ).sum().item()
-            total_images += current_batch_size
-
-            current_loss = total_loss / total_images
-            current_accuracy = correct_predictions / total_images
-
-            progress_bar.set_postfix(
-                loss=f"{current_loss:.4f}",
-                accuracy=f"{current_accuracy * 100:.2f}%",
-            )
-
-    return (
-        total_loss / total_images,
-        correct_predictions / total_images,
-    )
-
-
-# -------------------- MAIN --------------------
 
 def main():
-    print("Using device:", DEVICE)
-    print("Batch size:", BATCH_SIZE)
-    print("Epochs:", EPOCHS)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--train", required=True, type=Path)
+    ap.add_argument("--val", type=Path)
+    ap.add_argument("--test", type=Path)
+    ap.add_argument("--out", type=Path, default=PROJECT_ROOT / "backend" / "weights" / "image_model.pth")
+    ap.add_argument("--epochs", type=int, default=5)
+    ap.add_argument("--batch-size", type=int, default=128)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--max-train", type=int, default=0, help="cap training images (0 = all)")
+    args = ap.parse_args()
 
-    (
-        train_loader,
-        validation_loader,
-        class_mapping,
-    ) = create_data_loaders()
+    torch.manual_seed(42)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print("Device:", device)
 
-    model = ImageCNN(num_classes=2).to(DEVICE)
+    full = datasets.ImageFolder(args.train, transform=train_tf)
+    mapping = {k.lower(): v for k, v in full.class_to_idx.items()}
+    assert mapping == {"fake": 0, "real": 1}, f"unexpected classes {full.class_to_idx}"
 
-    # Freeze all pretrained ResNet layers
-    for parameter in model.cnn.parameters():
-        parameter.requires_grad = False
+    g = torch.Generator().manual_seed(42)
+    order = torch.randperm(len(full), generator=g).tolist()
+    if args.val:
+        train_idx, val_ds = order, datasets.ImageFolder(args.val, transform=eval_tf)
+    else:
+        n_val = len(full) // 10
+        train_idx = order[n_val:]
+        val_ds = Subset(datasets.ImageFolder(args.train, transform=eval_tf), order[:n_val])
+    if args.max_train:
+        train_idx = train_idx[:args.max_train]
+    train_ds = Subset(full, train_idx)
+    print(f"train {len(train_ds)}  val {len(val_ds)}")
 
-    # Train only the final Real/Fake classifier
-    for parameter in model.cnn.fc.parameters():
-        parameter.requires_grad = True
+    kw = dict(num_workers=args.workers, pin_memory=device.type == "cuda", persistent_workers=args.workers > 0)
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True, **kw)
+    val_loader = DataLoader(val_ds, batch_size=256, **kw)
 
-    loss_function = nn.CrossEntropyLoss()
+    model = ImageCNN().to(device)
+    backbone = [p for n, p in model.named_parameters() if not n.startswith("cnn.fc")]
+    optimizer = torch.optim.AdamW([{"params": backbone, "lr": args.lr / 10},
+                                   {"params": model.cnn.fc.parameters(), "lr": args.lr}], weight_decay=1e-4)
+    steps = args.epochs * len(train_loader)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: 0.5 * (1 + math.cos(math.pi * min(s, steps) / steps)))
+    scaler = torch.amp.GradScaler(enabled=device.type == "cuda")
+    loss_fn = nn.CrossEntropyLoss(label_smoothing=0.05)
 
-    optimizer = Adam(
-        model.cnn.fc.parameters(),
-        lr=LEARNING_RATE,
-    )
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    best, history = -1.0, []
+    for epoch in range(1, args.epochs + 1):
+        model.train(); t0 = time.time(); total, seen = 0.0, 0
+        for step, (x, y) in enumerate(train_loader, 1):
+            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device.type, enabled=device.type == "cuda"):
+                loss = loss_fn(model(x), y)
+            scaler.scale(loss).backward(); scaler.step(optimizer); scaler.update(); scheduler.step()
+            total += loss.item() * y.size(0); seen += y.size(0)
+            if step % 200 == 0:
+                print(f"  epoch {epoch} step {step}/{len(train_loader)} loss {total / seen:.4f}", flush=True)
+        val = evaluate(model, val_loader, device)
+        history.append({"epoch": epoch, "train_loss": total / seen, **{f"val_{k}": v for k, v in val.items()}})
+        print(f"Epoch {epoch}: loss {total / seen:.4f} val acc {val['accuracy']:.4f} AUC {val['auc']:.4f} ({time.time() - t0:.0f}s)", flush=True)
+        if val["accuracy"] > best:
+            best = val["accuracy"]
+            torch.save({"model_state_dict": model.state_dict(), "class_mapping": {"fake": 0, "real": 1},
+                        "validation_accuracy": val["accuracy"], "val_metrics": val, "epoch": epoch,
+                        "architecture": "resnet18 (fully fine-tuned)", "image_size": 224}, args.out)
+            print("  saved best ->", args.out)
 
-    best_validation_accuracy = 0.0
-
-    WEIGHTS_FOLDER.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    for epoch in range(1, EPOCHS + 1):
-        train_loss, train_accuracy = train_one_epoch(
-            model,
-            train_loader,
-            loss_function,
-            optimizer,
-            epoch,
-        )
-
-        validation_loss, validation_accuracy = validate(
-            model,
-            validation_loader,
-            loss_function,
-            epoch,
-        )
-
-        print(
-            f"\nEpoch [{epoch}/{EPOCHS}]\n"
-            f"Train Loss: {train_loss:.4f}\n"
-            f"Train Accuracy: {train_accuracy * 100:.2f}%\n"
-            f"Validation Loss: {validation_loss:.4f}\n"
-            f"Validation Accuracy: {validation_accuracy * 100:.2f}%\n"
-        )
-
-        if validation_accuracy > best_validation_accuracy:
-            best_validation_accuracy = validation_accuracy
-
-            torch.save(
-                {
-                    "model_state_dict": model.state_dict(),
-                    "class_mapping": class_mapping,
-                    "validation_accuracy": validation_accuracy,
-                    "epoch": epoch,
-                },
-                WEIGHTS_PATH,
-            )
-
-            print("Best model saved:", WEIGHTS_PATH)
-
-    print(
-        "\nTraining completed."
-        f"\nBest validation accuracy: "
-        f"{best_validation_accuracy * 100:.2f}%"
-    )
+    report = {"best_val_accuracy": best, "history": history}
+    if args.test:
+        model.load_state_dict(torch.load(args.out, map_location=device)["model_state_dict"])
+        test_loader = DataLoader(datasets.ImageFolder(args.test, transform=eval_tf), batch_size=256, **kw)
+        report["test"] = evaluate(model, test_loader, device)
+        print("TEST:", json.dumps(report["test"]))
+    args.out.with_suffix(".metrics.json").write_text(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
