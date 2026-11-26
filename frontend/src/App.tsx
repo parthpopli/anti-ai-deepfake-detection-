@@ -1,170 +1,136 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
-import FileUpload from "./components/FileUpload";
-import ResultCard from "./components/ResultCard";
-
-import {
-  predictFile,
-  type PredictionResult,
-} from "./services/api";
+import Header from "./components/Header";
+import Hero from "./components/Hero";
+import History, { type HistoryItem } from "./components/History";
+import HowItWorks from "./components/HowItWorks";
+import ModelCards from "./components/ModelCards";
+import ResultPanel from "./components/ResultPanel";
+import UploadPanel from "./components/UploadPanel";
+import { getHealth, getSamples, loadSample, predictFile, type Health, type PredictionResult, type Sample } from "./services/api";
 
 import "./App.css";
 
 function App() {
-  const [selectedFile, setSelectedFile] =
-    useState<File | null>(null);
+  const [file, setFile] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState<PredictionResult | null>(null);
+  const [error, setError] = useState("");
+  const [health, setHealth] = useState<Health | null>(null);
+  const [online, setOnline] = useState<boolean | null>(null);
+  const [samples, setSamples] = useState<Sample[]>([]);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
 
-  const [loading, setLoading] =
-    useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    const check = () =>
+      getHealth()
+        .then((h) => {
+          if (cancelled) return;
+          setHealth(h);
+          setOnline(true);
+        })
+        .catch(() => !cancelled && setOnline(false));
+    check();
+    getSamples().then((s) => !cancelled && setSamples(s)).catch(() => undefined);
+    const timer = window.setInterval(check, 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
 
-  const [result, setResult] =
-    useState<PredictionResult | null>(null);
+  useEffect(() => () => {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+  }, [previewUrl]);
 
-  const [error, setError] =
-    useState("");
-
-  function handleFileSelect(file: File) {
-    setSelectedFile(file);
+  function selectFile(next: File) {
+    setFile(next);
+    setPreviewUrl(URL.createObjectURL(next));
     setResult(null);
     setError("");
   }
 
-  async function handleAnalyze() {
-    if (!selectedFile) {
-      return;
-    }
+  function clearFile() {
+    setFile(null);
+    setPreviewUrl(null);
+    setResult(null);
+    setError("");
+  }
 
+  async function analyze(target: File | null = file) {
+    if (!target) return;
+    setLoading(true);
+    setError("");
+    setResult(null);
+    const started = Date.now();
     try {
-      setLoading(true);
-      setError("");
-      setResult(null);
-
-      const predictionResult =
-        await predictFile(selectedFile);
-
-      setResult(predictionResult);
-    } catch (error) {
+      const prediction = await predictFile(target);
+      // keep the scan visible long enough to read the pipeline log
+      await new Promise((r) => setTimeout(r, Math.max(0, 1800 - (Date.now() - started))));
+      setResult(prediction);
+      if (prediction.prediction !== "unavailable") {
+        setHistory((items) => [{ ...prediction, at: new Date() }, ...items].slice(0, 8));
+      }
+    } catch (err) {
       setError(
-        error instanceof Error
-          ? error.message
-          : "Something went wrong"
+        err instanceof TypeError
+          ? "Can't reach the backend. Start it with: uvicorn main:app"
+          : err instanceof Error ? err.message : "Something went wrong",
       );
     } finally {
       setLoading(false);
     }
   }
 
+  async function trySample(sample: Sample) {
+    try {
+      const sampleFile = await loadSample(sample);
+      selectFile(sampleFile);
+      analyze(sampleFile);
+    } catch {
+      setError("Could not load that sample from the backend.");
+    }
+  }
+
   return (
-    <div className="application">
-      <header className="navbar">
-        <div className="brand">
-          <div className="brand-icon">D</div>
+    <div className="app">
+      <div className="backdrop" aria-hidden="true">
+        <div className="orb orb-a" />
+        <div className="orb orb-b" />
+        <div className="orb orb-c" />
+        <div className="grid" />
+      </div>
 
-          <div>
-            <strong>DeepGuard</strong>
-            <span>Deepfake Detection</span>
-          </div>
-        </div>
+      <Header online={online} />
 
-        <div className="navbar-status">
-          <span className="status-dot" />
-          Models online
-        </div>
-      </header>
+      <main className="container">
+        <Hero health={health} />
 
-      <main className="main-content">
-        <section className="hero-section">
-          <div className="hero-badge">
-            AI-POWERED MEDIA VERIFICATION
-          </div>
-
-          <h1>
-            Detect manipulated media with
-            multimodal deep learning
-          </h1>
-
-          <p>
-            Analyze images, videos, and audio using
-            dedicated CNN and CNN-LSTM pipelines.
-          </p>
-
-          <div className="model-summary">
-            <div>
-              <span>IMAGE</span>
-              <strong>ResNet18 CNN</strong>
-            </div>
-
-            <div>
-              <span>VIDEO</span>
-              <strong>CNN + LSTM</strong>
-            </div>
-
-            <div>
-              <span>AUDIO</span>
-              <strong>CNN + LSTM</strong>
-            </div>
-          </div>
-        </section>
-
-        <div className="workspace">
-          <FileUpload
-            selectedFile={selectedFile}
+        <section className="workspace" id="analyze">
+          <UploadPanel
+            file={file}
+            previewUrl={previewUrl}
             loading={loading}
-            onFileSelect={handleFileSelect}
-            onAnalyze={handleAnalyze}
+            samples={samples}
+            extensions={health?.extensions}
+            onSelect={selectFile}
+            onSample={trySample}
+            onClear={clearFile}
+            onAnalyze={() => analyze()}
           />
-
-          {error && (
-            <div className="error-panel">
-              <strong>Analysis failed</strong>
-              <p>{error}</p>
-            </div>
-          )}
-
-          {result && (
-            <ResultCard result={result} />
-          )}
-        </div>
-
-        <section className="information-section">
-          <article>
-            <span>01</span>
-            <h3>Upload media</h3>
-            <p>
-              Select an image, video, or audio file
-              from your device.
-            </p>
-          </article>
-
-          <article>
-            <span>02</span>
-            <h3>AI analysis</h3>
-            <p>
-              The backend preprocesses the file and
-              runs the matching trained model.
-            </p>
-          </article>
-
-          <article>
-            <span>03</span>
-            <h3>Review result</h3>
-            <p>
-              View the prediction, confidence, and
-              class probabilities.
-            </p>
-          </article>
+          <ResultPanel file={file} loading={loading} result={result} error={error} />
         </section>
+
+        {history.length > 0 && <History items={history} />}
+        <ModelCards health={health} online={online} />
+        <HowItWorks />
       </main>
 
-      <footer>
-        <p>
-          DeepShield — Multimodal Deepfake Detection
-          System
-        </p>
-
-        <p>
-          React · FastAPI · PyTorch · OpenCV · Librosa
-        </p>
+      <footer className="footer container">
+        <span>DeepShield · Multimodal Deepfake Detection</span>
+        <span className="mono">React · FastAPI · PyTorch · OpenCV · Librosa</span>
       </footer>
     </div>
   );

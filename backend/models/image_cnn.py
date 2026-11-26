@@ -4,20 +4,14 @@ from torchvision import models
 
 
 class ImageCNN(nn.Module):
-    def __init__(self, num_classes: int = 2):
+    """ResNet18 with a Real/Fake head. Output: (batch, 2) logits, 0 = fake, 1 = real."""
+
+    def __init__(self, num_classes: int = 2, pretrained: bool = True):
         super().__init__()
-
-        # Pretrained CNN that extracts image features
-        self.cnn = models.resnet18(
-            weights=models.ResNet18_Weights.DEFAULT
-        )
-
-        # Replace original classifier with Real/Fake classifier
-        input_features = self.cnn.fc.in_features
-
+        self.cnn = models.resnet18(weights=models.ResNet18_Weights.DEFAULT if pretrained else None)
         self.cnn.fc = nn.Sequential(
             nn.Dropout(0.4),
-            nn.Linear(input_features, num_classes)
+            nn.Linear(self.cnn.fc.in_features, num_classes),
         )
 
     def forward(self, image: torch.Tensor) -> torch.Tensor:
